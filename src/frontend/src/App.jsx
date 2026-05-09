@@ -9,6 +9,12 @@ export default function App() {
   const [indexed, setIndexed] = useState(false)
   const [docName, setDocName] = useState(null)
 
+  function handleIndexed(name) {
+    setIndexed(false)
+    setDocName(name)
+    setTimeout(() => setIndexed(true), 0)
+  }
+
   return (
     <div className={styles.shell}>
       <div className={styles.window}>
@@ -23,12 +29,9 @@ export default function App() {
         <div className={styles.body}>
           <Sidebar
             apiBase={API_BASE}
-            onIndexed={(name) => {
-              setIndexed(true)
-              setDocName(name)
-            }}
+            onIndexed={handleIndexed}
           />
-          <ChatPanel apiBase={API_BASE} indexed={indexed} />
+          <ChatPanel apiBase={API_BASE} indexed={indexed} docName={docName} />
         </div>
       </div>
     </div>
