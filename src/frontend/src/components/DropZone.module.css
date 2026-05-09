@@ -1,0 +1,39 @@
+.zone {
+  border: 0.5px dashed var(--color-border-strong);
+  border-radius: var(--radius-md);
+  padding: 22px 14px;
+  text-align: center;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s;
+  background: var(--color-surface);
+  user-select: none;
+}
+
+.zone:hover,
+.dragging {
+  background: var(--color-bg);
+  border-color: var(--color-text-tertiary);
+}
+
+.icon {
+  width: 24px;
+  height: 24px;
+  color: var(--color-text-tertiary);
+  margin: 0 auto 8px;
+  display: block;
+}
+
+.label {
+  font-size: 12px;
+  color: var(--color-text-secondary);
+  line-height: 1.6;
+}
+
+.link {
+  color: var(--color-text-primary);
+  font-weight: 500;
+}
+
+.hidden {
+  display: none;
+}
