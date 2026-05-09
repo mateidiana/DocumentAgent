@@ -28,7 +28,7 @@ export default function App() {
               setDocName(name)
             }}
           />
-          <ChatPanel apiBase={API_BASE} indexed={indexed} />
+          <ChatPanel apiBase={API_BASE} indexed={indexed} docName={docName} />
         </div>
       </div>
     </div>

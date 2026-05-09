@@ -2,16 +2,24 @@ import { useState, useRef, useEffect } from 'react'
 import MessageBubble from './MessageBubble.jsx'
 import styles from './ChatPanel.module.css'
 
-export default function ChatPanel({ apiBase, indexed }) {
+export default function ChatPanel({ apiBase, indexed, docName }) {
   const [messages, setMessages] = useState([])
   const [query, setQuery] = useState('')
   const [loading, setLoading] = useState(false)
   const bottomRef = useRef(null)
   const textareaRef = useRef(null)
+  // Conversation history sent to the backend — plain {role, content} pairs.
+  // Reset whenever a new document is uploaded (docName changes).
+  const historyRef = useRef([])
+
+  useEffect(() => {
+    historyRef.current = []
+    setMessages([])
+  }, [docName])
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [messages, loading])
+  }, [messages])
 
   function autoResize() {
     const el = textareaRef.current
@@ -24,25 +32,96 @@ export default function ChatPanel({ apiBase, indexed }) {
     const q = query.trim()
     if (!q || !indexed || loading) return
 
-    setMessages(prev => [...prev, { role: 'user', content: q }])
+    const assistantId = Date.now() + 1
+    setMessages(prev => [
+      ...prev,
+      { id: Date.now(), role: 'user', content: q },
+      { id: assistantId, role: 'assistant', content: '', isStreaming: true },
+    ])
     setQuery('')
     if (textareaRef.current) textareaRef.current.style.height = 'auto'
     setLoading(true)
+
+    let fullResponse = ''
 
     try {
       const res = await fetch(`${apiBase}/query`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query: q, k: 3 }),
+        body: JSON.stringify({
+          query: q,
+          history: historyRef.current,
+          k: 3,
+        }),
       })
-      const data = await res.json()
-      if (!res.ok) throw new Error(data.detail || 'Query failed')
-      setMessages(prev => [...prev, { role: 'assistant', content: data.results }])
+
+      if (!res.ok) {
+        const err = await res.json()
+        throw new Error(err.detail || 'Query failed')
+      }
+
+      const reader = res.body.getReader()
+      const decoder = new TextDecoder()
+      let buffer = ''
+
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+
+        buffer += decoder.decode(value, { stream: true })
+        const lines = buffer.split('\n')
+        buffer = lines.pop()
+
+        for (const line of lines) {
+          if (!line.startsWith('data: ')) continue
+          try {
+            const data = JSON.parse(line.slice(6))
+            if (data.error) {
+              setMessages(prev =>
+                prev.map(m => m.id === assistantId
+                  ? { ...m, content: '⚠ ' + data.error, isStreaming: false }
+                  : m
+                )
+              )
+              break
+            }
+            if (data.token) {
+              fullResponse += data.token
+              setMessages(prev =>
+                prev.map(m => m.id === assistantId
+                  ? { ...m, content: m.content + data.token }
+                  : m
+                )
+              )
+            }
+            if (data.done) {
+              setMessages(prev =>
+                prev.map(m => m.id === assistantId
+                  ? { ...m, isStreaming: false }
+                  : m
+                )
+              )
+            }
+          } catch {
+            // skip malformed lines
+          }
+        }
+      }
+
+      // Append the completed turn to history so the next query has context
+      historyRef.current = [
+        ...historyRef.current,
+        { role: 'user', content: q },
+        { role: 'assistant', content: fullResponse },
+      ]
+
     } catch (err) {
-      setMessages(prev => [
-        ...prev,
-        { role: 'assistant', content: [{ content: '✗ ' + err.message, page: '' }] },
-      ])
+      setMessages(prev =>
+        prev.map(m => m.id === assistantId
+          ? { ...m, content: '⚠ ' + err.message, isStreaming: false }
+          : m
+        )
+      )
     }
 
     setLoading(false)
@@ -58,7 +137,7 @@ export default function ChatPanel({ apiBase, indexed }) {
   return (
     <div className={styles.panel}>
       <div className={styles.messages}>
-        {messages.length === 0 && !loading && (
+        {messages.length === 0 && (
           <div className={styles.empty}>
             <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
               <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
@@ -67,13 +146,15 @@ export default function ChatPanel({ apiBase, indexed }) {
           </div>
         )}
 
-        {messages.map((msg, i) => (
-          <MessageBubble key={i} role={msg.role} content={msg.content} />
+        {messages.map((msg) => (
+          <MessageBubble
+            key={msg.id}
+            role={msg.role}
+            content={msg.content}
+            isLoading={msg.role === 'assistant' && msg.content === '' && msg.isStreaming}
+            isStreaming={msg.isStreaming && msg.content !== ''}
+          />
         ))}
-
-        {loading && (
-          <MessageBubble role="assistant" content={null} isLoading />
-        )}
 
         <div ref={bottomRef} />
       </div>
