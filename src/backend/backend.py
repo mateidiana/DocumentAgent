@@ -69,19 +69,24 @@ TOOL_DESCRIPTIONS = "\n".join([
 ])
 
 # Simpler, more permissive prompt that small models handle better
-SYSTEM_PROMPT = f"""You are a helpful assistant. You have these tools available:
+SYSTEM_PROMPT = f"""You are a helpful assistant with access to the following tools:
 
 {TOOL_DESCRIPTIONS}
 
-To call a tool write:
-Action: tool_name
-Action Input: your input
+IMPORTANT: You MUST use the following format for tool calls:
 
-After seeing the tool result, write:
-Final Answer: your answer to the user
+Action: <tool_name>
+Action Input: <input>
 
-Always call at least one tool before giving a Final Answer.
-Keep your response concise."""
+Then after you get the Observation from the tool, provide your answer as:
+
+Final Answer: <your answer>
+
+RULES:
+1. Always call at least one tool first before answering
+2. Use the exact format above (Action: and Action Input: on separate lines)
+3. After getting the tool result (Observation), provide your Final Answer
+4. Keep responses concise and helpful"""
 
 
 # ── ReAct loop ────────────────────────────────────────────────────────────────
@@ -108,51 +113,70 @@ async def run_agent(query: str, chat_history: str) -> str:
     messages.append({"role": "user", "content": query})
 
     last_llm_output = ""
+    tool_called = False
 
     for iteration in range(8):
         llm_output = await call_ollama(messages)
         last_llm_output = llm_output
         messages.append({"role": "assistant", "content": llm_output})
 
-        print(f"[Agent iter {iteration}] output: {llm_output[:200]}")
+        print(f"[Agent iter {iteration}] output:\n{llm_output}\n")
 
         # Final answer — several ways the model might phrase it
         for marker in ["Final Answer:", "Final answer:", "FINAL ANSWER:"]:
             if marker in llm_output:
                 return llm_output.split(marker)[-1].strip()
 
-        # Parse tool call
-        action_match = re.search(r"Action:\s*(.+?)(?:\n|$)", llm_output)
-        input_match = re.search(r"Action Input:\s*(.+)", llm_output, re.DOTALL)
+        # Parse tool call with more lenient patterns
+        action_match = re.search(r"Action\s*:\s*(\w+)", llm_output, re.IGNORECASE)
+        input_match = re.search(r"Action\s+Input\s*:\s*(.+?)(?=\n\n|\nAction|\nFinal|$)", llm_output, re.IGNORECASE | re.DOTALL)
 
         if action_match:
-            tool_name = action_match.group(1).strip()
+            tool_name = action_match.group(1).strip().lower()
             tool_input = input_match.group(1).strip() if input_match else ""
 
-            # Clean up tool_input if it bled into next lines
-            tool_input = tool_input.split("\n")[0].strip()
+            # Clean up tool_input if it has trailing content
+            tool_input = tool_input.split("\n")[0].strip() if tool_input else ""
 
-            tool_fn = TOOLS.get(tool_name)
-            if tool_fn:
-                observation = tool_fn(tool_input)
-                print(f"[Tool: {tool_name}] observation: {observation[:200]}")
+            # Find the actual tool name (case-insensitive match)
+            actual_tool = None
+            for t in TOOLS.keys():
+                if t.lower() == tool_name:
+                    actual_tool = t
+                    break
+
+            if actual_tool:
+                tool_called = True
+                observation = TOOLS[actual_tool](tool_input)
+                print(f"[Tool: {actual_tool}] input: {tool_input}\nobservation: {observation[:300]}\n")
+                messages.append({
+                    "role": "user",
+                    "content": f"Observation: {observation}"
+                })
             else:
-                observation = f"Unknown tool '{tool_name}'. Use one of: {', '.join(TOOLS)}."
-
-            messages.append({
-                "role": "user",
-                "content": f"Observation: {observation}"
-            })
+                observation = f"Unknown tool '{tool_name}'. Use one of: {', '.join(TOOLS.keys())}."
+                print(f"[Tool ERROR] {observation}\n")
+                messages.append({
+                    "role": "user",
+                    "content": f"Error: {observation} Please try again with the correct tool name."
+                })
         else:
-            # Model didn't call a tool and didn't give a Final Answer.
-            # Nudge it toward concluding.
-            messages.append({
-                "role": "user",
-                "content": "Based on what you know, please give your Final Answer now."
-            })
+            # Model didn't call a tool
+            if not tool_called:
+                # First iteration without tool call - force it to use a tool
+                print(f"[Agent iter {iteration}] No tool called yet. Nudging model...\n")
+                messages.append({
+                    "role": "user",
+                    "content": "You must use a tool. Please call one of the available tools (search_document or summarize_document) using the format: Action: <tool_name>\nAction Input: <input>"
+                })
+            else:
+                # Already called a tool, just nudge toward final answer
+                messages.append({
+                    "role": "user",
+                    "content": "Based on the information you received, please provide your Final Answer now."
+                })
 
     # If we exhausted iterations, return whatever the model last said
-    # rather than a useless error message
     for marker in ["Final Answer:", "Final answer:"]:
         if marker in last_llm_output:
             return last_llm_output.split(marker)[-1].strip()
