@@ -2,19 +2,15 @@ from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
-import tempfile
-import os
-import shutil
-import json
-import httpx
+import tempfile, os, shutil, json, re, asyncio, httpx
 
 from langchain_community.document_loaders import PyPDFLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_community.vectorstores import Chroma
+import numexpr as ne
 
 app = FastAPI()
-
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -25,14 +21,150 @@ app.add_middleware(
 OLLAMA_URL = "http://localhost:11434/api/chat"
 OLLAMA_MODEL = "llama3.2"
 
+print("Loading embedding model...")
 embedding_model = HuggingFaceEmbeddings(model_name="all-MiniLM-L6-v2")
-vector_db = None
+print("Embedding model ready.")
 
+vector_db = None
+doc_chunks = []
+
+
+# ── Tools ─────────────────────────────────────────────────────────────────────
+
+def search_document(query: str) -> str:
+    if vector_db is None:
+        return "No document has been uploaded yet."
+    results = vector_db.similarity_search(query, k=3)
+    if not results:
+        return "No relevant content found."
+    return "\n\n".join(
+        f"[Page {r.metadata.get('page', 0) + 1}]\n{r.page_content}"
+        for r in results
+    )
+
+def summarize_document(_: str) -> str:
+    if not doc_chunks:
+        return "No document has been uploaded yet."
+    sample = doc_chunks[:8]
+    combined = "\n\n".join(c.page_content for c in sample)
+    return f"Document sample ({len(doc_chunks)} chunks total):\n\n{combined}"
+
+def calculate(expression: str) -> str:
+    try:
+        result = ne.evaluate(expression.strip())
+        return str(result)
+    except Exception as e:
+        return f"Calculation error: {e}"
+
+TOOLS = {
+    "search_document": search_document,
+    "summarize_document": summarize_document,
+    "calculate": calculate,
+}
+
+TOOL_DESCRIPTIONS = "\n".join([
+    "search_document(query) - Search for specific information in the document",
+    "summarize_document(any) - Get an overview/summary of the whole document",
+    "calculate(expression) - Evaluate math like '2+2' or '100*0.15'",
+])
+
+# Simpler, more permissive prompt that small models handle better
+SYSTEM_PROMPT = f"""You are a helpful assistant. You have these tools available:
+
+{TOOL_DESCRIPTIONS}
+
+To call a tool write:
+Action: tool_name
+Action Input: your input
+
+After seeing the tool result, write:
+Final Answer: your answer to the user
+
+Always call at least one tool before giving a Final Answer.
+Keep your response concise."""
+
+
+# ── ReAct loop ────────────────────────────────────────────────────────────────
+
+async def call_ollama(messages: list[dict]) -> str:
+    async with httpx.AsyncClient(timeout=120) as client:
+        resp = await client.post(
+            OLLAMA_URL,
+            json={"model": OLLAMA_MODEL, "messages": messages, "stream": False},
+        )
+        resp.raise_for_status()
+        return resp.json()["message"]["content"]
+
+
+async def run_agent(query: str, chat_history: str) -> str:
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+
+    if chat_history:
+        messages.append({
+            "role": "system",
+            "content": f"Previous conversation:\n{chat_history}"
+        })
+
+    messages.append({"role": "user", "content": query})
+
+    last_llm_output = ""
+
+    for iteration in range(8):
+        llm_output = await call_ollama(messages)
+        last_llm_output = llm_output
+        messages.append({"role": "assistant", "content": llm_output})
+
+        print(f"[Agent iter {iteration}] output: {llm_output[:200]}")
+
+        # Final answer — several ways the model might phrase it
+        for marker in ["Final Answer:", "Final answer:", "FINAL ANSWER:"]:
+            if marker in llm_output:
+                return llm_output.split(marker)[-1].strip()
+
+        # Parse tool call
+        action_match = re.search(r"Action:\s*(.+?)(?:\n|$)", llm_output)
+        input_match = re.search(r"Action Input:\s*(.+)", llm_output, re.DOTALL)
+
+        if action_match:
+            tool_name = action_match.group(1).strip()
+            tool_input = input_match.group(1).strip() if input_match else ""
+
+            # Clean up tool_input if it bled into next lines
+            tool_input = tool_input.split("\n")[0].strip()
+
+            tool_fn = TOOLS.get(tool_name)
+            if tool_fn:
+                observation = tool_fn(tool_input)
+                print(f"[Tool: {tool_name}] observation: {observation[:200]}")
+            else:
+                observation = f"Unknown tool '{tool_name}'. Use one of: {', '.join(TOOLS)}."
+
+            messages.append({
+                "role": "user",
+                "content": f"Observation: {observation}"
+            })
+        else:
+            # Model didn't call a tool and didn't give a Final Answer.
+            # Nudge it toward concluding.
+            messages.append({
+                "role": "user",
+                "content": "Based on what you know, please give your Final Answer now."
+            })
+
+    # If we exhausted iterations, return whatever the model last said
+    # rather than a useless error message
+    for marker in ["Final Answer:", "Final answer:"]:
+        if marker in last_llm_output:
+            return last_llm_output.split(marker)[-1].strip()
+
+    return last_llm_output.strip() or "I could not find a suitable answer in the document."
+
+
+# ── FastAPI models ────────────────────────────────────────────────────────────
 
 class Message(BaseModel):
-    role: str      # "user" or "assistant"
+    role: str
     content: str
-
 
 class QueryRequest(BaseModel):
     query: str
@@ -40,9 +172,11 @@ class QueryRequest(BaseModel):
     k: int = 3
 
 
+# ── Endpoints ─────────────────────────────────────────────────────────────────
+
 @app.post("/upload")
 async def upload_pdf(file: UploadFile = File(...)):
-    global vector_db
+    global vector_db, doc_chunks
 
     if not file.filename.endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Only PDF files are supported.")
@@ -52,11 +186,14 @@ async def upload_pdf(file: UploadFile = File(...)):
         tmp_path = tmp.name
 
     try:
+        print(f"Loading PDF: {file.filename}")
         loader = PyPDFLoader(tmp_path)
         docs = loader.load()
+        print(f"Loaded {len(docs)} pages")
 
         splitter = RecursiveCharacterTextSplitter(chunk_size=600, chunk_overlap=100)
-        chunks = splitter.split_documents(docs)
+        doc_chunks = splitter.split_documents(docs)
+        print(f"Created {len(doc_chunks)} chunks")
 
         if vector_db is not None:
             try:
@@ -64,16 +201,21 @@ async def upload_pdf(file: UploadFile = File(...)):
             except Exception:
                 pass
 
+        print("Embedding chunks...")
         vector_db = Chroma.from_documents(
-            documents=chunks,
+            documents=doc_chunks,
             embedding=embedding_model,
         )
+        print("Indexing complete.")
 
         return {
-            "message": f"Indexed {len(chunks)} chunks from {len(docs)} pages.",
-            "chunks": len(chunks),
+            "message": f"Indexed {len(doc_chunks)} chunks from {len(docs)} pages.",
+            "chunks": len(doc_chunks),
             "pages": len(docs),
         }
+    except Exception as e:
+        print(f"Upload error: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
     finally:
         os.unlink(tmp_path)
 
@@ -83,61 +225,19 @@ async def query(req: QueryRequest):
     if vector_db is None:
         raise HTTPException(status_code=400, detail="No document uploaded yet.")
 
-    # 1. Retrieve relevant chunks for the current question
-    results = vector_db.similarity_search(req.query, k=req.k)
-    context = "\n\n".join(
-        f"[Page {r.metadata.get('page', 0) + 1}]\n{r.page_content}"
-        for r in results
+    chat_history = "\n".join(
+        f"{m.role.capitalize()}: {m.content}" for m in req.history
     )
 
-    # 2. Build the message list for Ollama:
-    #    system prompt → previous turns → current user message (with context injected)
-    system_prompt = (
-        "You are a helpful assistant that answers questions based strictly on the "
-        "provided document excerpts. If the answer is not contained in the excerpts, "
-        "say so honestly. Do not make up information. "
-        "The conversation history is provided so you can answer follow-up questions correctly."
-    )
-
-    ollama_messages = [{"role": "system", "content": system_prompt}]
-
-    # Append previous turns as-is (no context injection needed for old turns)
-    for msg in req.history:
-        ollama_messages.append({"role": msg.role, "content": msg.content})
-
-    # Inject retrieved context only into the latest user message
-    user_message_with_context = (
-        f"Document excerpts (retrieved for this question):\n\n{context}\n\n"
-        f"---\n\nQuestion: {req.query}"
-    )
-    ollama_messages.append({"role": "user", "content": user_message_with_context})
-
-    # 3. Stream response from Ollama
-    async def stream_ollama():
-        payload = {
-            "model": OLLAMA_MODEL,
-            "messages": ollama_messages,
-            "stream": True,
-        }
+    async def stream():
         try:
-            async with httpx.AsyncClient(timeout=120) as client:
-                async with client.stream("POST", OLLAMA_URL, json=payload) as response:
-                    if response.status_code != 200:
-                        yield f"data: {json.dumps({'error': 'Ollama returned status ' + str(response.status_code)})}\n\n"
-                        return
-                    async for line in response.aiter_lines():
-                        if not line:
-                            continue
-                        try:
-                            chunk = json.loads(line)
-                            token = chunk.get("message", {}).get("content", "")
-                            if token:
-                                yield f"data: {json.dumps({'token': token})}\n\n"
-                            if chunk.get("done"):
-                                yield f"data: {json.dumps({'done': True})}\n\n"
-                        except json.JSONDecodeError:
-                            continue
+            answer = await run_agent(req.query, chat_history)
+            for char in answer:
+                yield f"data: {json.dumps({'token': char})}\n\n"
+            yield f"data: {json.dumps({'done': True})}\n\n"
         except httpx.ConnectError:
-            yield f"data: {json.dumps({'error': 'Could not connect to Ollama. Is it running? Run: ollama serve'})}\n\n"
+            yield f"data: {json.dumps({'error': 'Could not connect to Ollama. Run: ollama serve'})}\n\n"
+        except Exception as e:
+            yield f"data: {json.dumps({'error': str(e)})}\n\n"
 
-    return StreamingResponse(stream_ollama(), media_type="text/event-stream")
+    return StreamingResponse(stream(), media_type="text/event-stream")
