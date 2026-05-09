@@ -2,16 +2,19 @@ import { useState, useRef, useEffect } from 'react'
 import MessageBubble from './MessageBubble.jsx'
 import styles from './ChatPanel.module.css'
 
+// Module-level counter — guaranteed unique IDs regardless of timing
+let msgCounter = 0
+function nextId() { return ++msgCounter }
+
 export default function ChatPanel({ apiBase, indexed, docName }) {
   const [messages, setMessages] = useState([])
   const [query, setQuery] = useState('')
   const [loading, setLoading] = useState(false)
   const bottomRef = useRef(null)
   const textareaRef = useRef(null)
-  // Conversation history sent to the backend — plain {role, content} pairs.
-  // Reset whenever a new document is uploaded (docName changes).
   const historyRef = useRef([])
 
+  // Clear chat and history whenever a new document is uploaded
   useEffect(() => {
     historyRef.current = []
     setMessages([])
@@ -32,10 +35,15 @@ export default function ChatPanel({ apiBase, indexed, docName }) {
     const q = query.trim()
     if (!q || !indexed || loading) return
 
-    const assistantId = Date.now() + 1
+    // Use monotonic counter — Date.now() can return the same value twice
+    // in the same millisecond, making userId === assistantId and causing
+    // streamed tokens to overwrite the user bubble.
+    const userId = nextId()
+    const assistantId = nextId()
+
     setMessages(prev => [
       ...prev,
-      { id: Date.now(), role: 'user', content: q },
+      { id: userId, role: 'user', content: q },
       { id: assistantId, role: 'assistant', content: '', isStreaming: true },
     ])
     setQuery('')
@@ -76,6 +84,7 @@ export default function ChatPanel({ apiBase, indexed, docName }) {
           if (!line.startsWith('data: ')) continue
           try {
             const data = JSON.parse(line.slice(6))
+
             if (data.error) {
               setMessages(prev =>
                 prev.map(m => m.id === assistantId
@@ -103,12 +112,12 @@ export default function ChatPanel({ apiBase, indexed, docName }) {
               )
             }
           } catch {
-            // skip malformed lines
+            // skip malformed SSE lines
           }
         }
       }
 
-      // Append the completed turn to history so the next query has context
+      // Save completed turn into history for follow-up queries
       historyRef.current = [
         ...historyRef.current,
         { role: 'user', content: q },
