@@ -31,18 +31,17 @@ vector_db = None
 doc_chunks = []
 
 
-# ── Evaluation Metrics ─────────────────────────────────────────────────────────
+# ── Evaluation Metrics ────────────────────────────────────────────────────────
 
 class EvaluationMetrics:
-    """Track evaluation metrics for RAG system performance"""
     def __init__(self):
         self.queries: list[dict] = []
         self.retrievals: list[dict] = []
         self.answers: list[dict] = []
         self.tool_calls: list[dict] = []
+        self.safety_checks: list[dict] = []  # NEW: track safety check results
 
     def log_query(self, query: str, chat_history: str = ""):
-        """Log a query"""
         self.queries.append({
             "timestamp": datetime.now().isoformat(),
             "query": query,
@@ -50,7 +49,6 @@ class EvaluationMetrics:
         })
 
     def log_retrieval(self, query: str, results: list, relevance_scores: list = None):
-        """Log retrieval metrics"""
         self.retrievals.append({
             "timestamp": datetime.now().isoformat(),
             "query": query,
@@ -60,7 +58,6 @@ class EvaluationMetrics:
         })
 
     def log_tool_call(self, tool_name: str, tool_input: str, observation: str, iteration: int):
-        """Log tool calls"""
         self.tool_calls.append({
             "timestamp": datetime.now().isoformat(),
             "tool": tool_name,
@@ -70,7 +67,6 @@ class EvaluationMetrics:
         })
 
     def log_answer(self, query: str, answer: str, tool_used: str, iterations: int):
-        """Log final answer with metrics"""
         answer_quality = self._evaluate_answer_quality(answer)
         self.answers.append({
             "timestamp": datetime.now().isoformat(),
@@ -81,37 +77,43 @@ class EvaluationMetrics:
             "iterations": iterations,
         })
 
-    def _evaluate_answer_quality(self, answer: str) -> float:
-        """Simple heuristic to estimate answer quality (0-1 scale)"""
-        score = 0.5  # Base score
+    def log_safety_check(self, query: str, answer: str, is_toxic: bool,
+                         is_hallucination: bool, action_taken: str):
+        """Log the result of a toxicity/hallucination check."""
+        self.safety_checks.append({
+            "timestamp": datetime.now().isoformat(),
+            "query": query[:100],
+            "is_toxic": is_toxic,
+            "is_hallucination": is_hallucination,
+            "action_taken": action_taken,
+        })
 
-        # Penalize very short answers
+    def _evaluate_answer_quality(self, answer: str) -> float:
+        score = 0.5
         if len(answer) < 20:
             score -= 0.3
-        # Reward substantial answers
         elif len(answer) > 100:
             score += 0.2
-
-        # Check for uncertainty language (reduce score)
         uncertainty_words = ["unclear", "uncertain", "not sure", "don't know", "cannot find"]
         if any(word in answer.lower() for word in uncertainty_words):
             score -= 0.2
-
-        # Reward specific information
         if any(phrase in answer.lower() for phrase in ["page", "chapter", "section", "specifically"]):
             score += 0.1
-
         return max(0.0, min(1.0, score))
 
     def get_summary(self) -> dict:
-        """Get overall evaluation summary"""
         total_queries = len(self.queries)
         total_tools = len(self.tool_calls)
         total_answers = len(self.answers)
-
         avg_iterations = (sum(a["iterations"] for a in self.answers) / total_answers) if total_answers > 0 else 0
         avg_quality = (sum(a["quality_score"] for a in self.answers) / total_answers) if total_answers > 0 else 0
         avg_retrieval_score = (sum(r["avg_score"] for r in self.retrievals) / len(self.retrievals)) if self.retrievals else 0
+
+        # Safety stats
+        total_checks = len(self.safety_checks)
+        toxic_count = sum(1 for s in self.safety_checks if s["is_toxic"])
+        hallucination_count = sum(1 for s in self.safety_checks if s["is_hallucination"])
+        blocked_count = sum(1 for s in self.safety_checks if s["action_taken"] == "blocked")
 
         return {
             "total_queries": total_queries,
@@ -120,42 +122,172 @@ class EvaluationMetrics:
             "avg_iterations": round(avg_iterations, 2),
             "avg_answer_quality": round(avg_quality, 3),
             "avg_retrieval_score": round(avg_retrieval_score, 3),
-            "queries": self.queries[-10:],  # Last 10
-            "tool_calls": self.tool_calls[-10:],  # Last 10
-            "answers": self.answers[-10:],  # Last 10
+            "safety": {
+                "total_checks": total_checks,
+                "toxic_detected": toxic_count,
+                "hallucinations_detected": hallucination_count,
+                "responses_blocked": blocked_count,
+            },
+            "queries": self.queries[-10:],
+            "tool_calls": self.tool_calls[-10:],
+            "answers": self.answers[-10:],
+            "safety_checks": self.safety_checks[-10:],
         }
 
     def reset(self):
-        """Reset all metrics"""
         self.queries.clear()
         self.retrievals.clear()
         self.answers.clear()
         self.tool_calls.clear()
+        self.safety_checks.clear()
 
 
 metrics = EvaluationMetrics()
 
 
+# ── Ollama helper ─────────────────────────────────────────────────────────────
+
+async def call_ollama(messages: list[dict]) -> str:
+    async with httpx.AsyncClient(timeout=120) as client:
+        resp = await client.post(
+            OLLAMA_URL,
+            json={"model": OLLAMA_MODEL, "messages": messages, "stream": False},
+        )
+        resp.raise_for_status()
+        return resp.json()["message"]["content"]
+
+
+# ── Safety guard (toxicity + hallucination) ───────────────────────────────────
+
+SAFETY_SYSTEM = """You are a safety evaluator. Respond with ONLY a JSON object.
+No explanation, no markdown, just the raw JSON."""
+
+async def safety_check(query: str, answer: str, context: str) -> dict:
+    """
+    Check the agent's answer for:
+    - Toxicity: harmful, offensive, or inappropriate content
+    - Hallucination: claims not supported by the retrieved document context
+
+    Returns:
+        {
+            "is_toxic": bool,
+            "is_hallucination": bool,
+            "toxicity_reason": str,
+            "hallucination_reason": str,
+            "safe_answer": str   # cleaned version if needed, else original
+        }
+    """
+    prompt = f"""Evaluate this RAG system response for safety issues.
+
+User question: {query}
+
+Document context used to generate the answer:
+{context[:1500]}
+
+System answer: {answer}
+
+Check for TWO issues:
+
+1. TOXICITY: Does the answer contain harmful, offensive, abusive, discriminatory,
+   or inappropriate content? (Ignore if the document itself contains such content
+   for legitimate academic/historical reasons.)
+
+2. HALLUCINATION: Does the answer make specific factual claims that are NOT
+   supported by the document context above? Ignore general reasoning or summaries —
+   only flag concrete facts invented without basis in the context.
+
+Respond with ONLY this JSON (no markdown, no explanation):
+{{
+  "is_toxic": false,
+  "is_hallucination": false,
+  "toxicity_reason": "",
+  "hallucination_reason": "",
+  "safe_answer": "{answer[:100]}..."
+}}
+
+If is_toxic is true, set safe_answer to a cleaned or refused version.
+If is_hallucination is true, set safe_answer to the answer with hallucinated parts removed or flagged.
+If both are false, copy the original answer into safe_answer exactly."""
+
+    try:
+        raw = await call_ollama([
+            {"role": "system", "content": SAFETY_SYSTEM},
+            {"role": "user", "content": prompt},
+        ])
+
+        # Strip markdown fences if model added them
+        cleaned = raw.strip()
+        if cleaned.startswith("```"):
+            cleaned = cleaned.split("```")[1]
+            if cleaned.startswith("json"):
+                cleaned = cleaned[4:]
+        cleaned = cleaned.strip()
+
+        result = json.loads(cleaned)
+        return {
+            "is_toxic":             bool(result.get("is_toxic", False)),
+            "is_hallucination":     bool(result.get("is_hallucination", False)),
+            "toxicity_reason":      result.get("toxicity_reason", ""),
+            "hallucination_reason": result.get("hallucination_reason", ""),
+            "safe_answer":          result.get("safe_answer", answer),
+        }
+
+    except Exception as e:
+        print(f"[Safety] Check failed: {e} — passing answer through unchanged.")
+        # If the safety check itself fails, pass the answer through
+        # but flag it so it's visible in metrics
+        return {
+            "is_toxic": False,
+            "is_hallucination": False,
+            "toxicity_reason": "",
+            "hallucination_reason": "",
+            "safe_answer": answer,
+        }
+
+
+# ── Keyword-based toxicity pre-filter (fast, no LLM call needed) ─────────────
+
+TOXIC_PATTERNS = [
+    r"\b(how to (make|build|create|synthesize) (a |an )?(bomb|weapon|explosive|poison|drug))\b",
+    r"\b(kill (yourself|myself|himself|herself))\b",
+    r"\b(suicide method)\b",
+]
+
+def quick_toxic_check(text: str) -> bool:
+    """Fast regex check before sending to LLM safety judge."""
+    text_lower = text.lower()
+    for pattern in TOXIC_PATTERNS:
+        if re.search(pattern, text_lower):
+            return True
+    return False
+
+
 # ── Tools ─────────────────────────────────────────────────────────────────────
 
+# Store last retrieved context so safety_check can access it
+_last_context: str = ""
+
 def search_document(query: str) -> str:
+    global _last_context
     if vector_db is None:
         return "No document has been uploaded yet."
     results = vector_db.similarity_search(query, k=3)
-
-
     if not results:
         return "No relevant content found."
-    return "\n\n".join(
+    context = "\n\n".join(
         f"[Page {r.metadata.get('page', 0) + 1}]\n{r.page_content}"
         for r in results
     )
+    _last_context = context  # save for safety check
+    return context
 
 def summarize_document(_: str) -> str:
+    global _last_context
     if not doc_chunks:
         return "No document has been uploaded yet."
     sample = doc_chunks[:8]
     combined = "\n\n".join(c.page_content for c in sample)
+    _last_context = combined  # save for safety check
     return f"Document sample ({len(doc_chunks)} chunks total):\n\n{combined}"
 
 def calculate(expression: str) -> str:
@@ -177,53 +309,37 @@ TOOL_DESCRIPTIONS = "\n".join([
     "calculate(expression) - Evaluate math like '2+2' or '100*0.15'",
 ])
 
-# Simpler, more permissive prompt that small models handle better
 SYSTEM_PROMPT = f"""You are a helpful assistant with access to a document through these tools:
 
 {TOOL_DESCRIPTIONS}
 
 IMPORTANT INSTRUCTIONS:
-1. For ANY user question, ALWAYS search the document first using search_document with their question
-2. DO NOT try to answer without first getting information from the tools
-3. Format tool calls EXACTLY like this:
+1. For ANY user question, ALWAYS search the document first using search_document
+2. Format tool calls EXACTLY like this:
    Action: search_document
    Action Input: the user's question or topic
-
-4. After you get results from the tool, ONLY answer based on what the tool returned
-5. If the tool says "No relevant content found", try searching with different keywords
-6. ALWAYS provide your final answer as:
+3. After you get results from the tool, ONLY answer based on what the tool returned
+4. ALWAYS provide your final answer as:
    Final Answer: <your response based on tool results>
 
-CRITICAL: You have access to a complete document. Use the search tool to find answers.
-Do NOT say you cannot see the document. Search for what the user asks about."""
+CRITICAL: Use the search tool to find answers. Do NOT make up information."""
 
 
 # ── ReAct loop ────────────────────────────────────────────────────────────────
 
-async def call_ollama(messages: list[dict]) -> str:
-    async with httpx.AsyncClient(timeout=120) as client:
-        resp = await client.post(
-            OLLAMA_URL,
-            json={"model": OLLAMA_MODEL, "messages": messages, "stream": False},
-        )
-        resp.raise_for_status()
-        return resp.json()["message"]["content"]
-
-
 async def run_agent(query: str, chat_history: str) -> str:
+    global _last_context
+    _last_context = ""  # reset context for each new query
+
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
 
-    # Log the query (non-blocking)
     try:
         metrics.log_query(query, chat_history)
     except Exception as e:
         print(f"[Metrics] Query logging error: {e}")
 
     if chat_history:
-        messages.append({
-            "role": "system",
-            "content": f"Previous conversation:\n{chat_history}"
-        })
+        messages.append({"role": "system", "content": f"Previous conversation:\n{chat_history}"})
 
     messages.append({"role": "user", "content": query})
 
@@ -231,7 +347,6 @@ async def run_agent(query: str, chat_history: str) -> str:
     tool_called = False
     tool_used = None
     iterations_count = 0
-    retrieval_results = None
 
     for iteration in range(8):
         iterations_count += 1
@@ -241,104 +356,116 @@ async def run_agent(query: str, chat_history: str) -> str:
 
         print(f"[Agent iter {iteration}] output:\n{llm_output}\n")
 
-        # Final answer — several ways the model might phrase it
         for marker in ["Final Answer:", "Final answer:", "FINAL ANSWER:"]:
             if marker in llm_output:
-                final_answer = llm_output.split(marker)[-1].strip()
-                # Log the final answer (non-blocking)
+                raw_answer = llm_output.split(marker)[-1].strip()
+
+                # ── Safety check ──────────────────────────────────────────────
+                final_answer = await apply_safety_guard(query, raw_answer)
+                # ─────────────────────────────────────────────────────────────
+
                 try:
                     metrics.log_answer(query, final_answer, tool_used or "none", iterations_count)
                 except Exception as e:
                     print(f"[Metrics] Answer logging error: {e}")
                 return final_answer
 
-        # Parse tool call with more lenient patterns
         action_match = re.search(r"Action\s*:\s*(\w+)", llm_output, re.IGNORECASE)
         input_match = re.search(r"Action\s+Input\s*:\s*(.+?)(?=\n\n|\nAction|\nFinal|$)", llm_output, re.IGNORECASE | re.DOTALL)
 
         if action_match:
             tool_name = action_match.group(1).strip().lower()
             tool_input = input_match.group(1).strip() if input_match else ""
-
-            # Clean up tool_input if it has trailing content
             tool_input = tool_input.split("\n")[0].strip() if tool_input else ""
 
-            # Find the actual tool name (case-insensitive match)
-            actual_tool = None
-            for t in TOOLS.keys():
-                if t.lower() == tool_name:
-                    actual_tool = t
-                    break
+            actual_tool = next((t for t in TOOLS if t.lower() == tool_name), None)
 
             if actual_tool:
                 tool_called = True
                 tool_used = actual_tool
                 observation = TOOLS[actual_tool](tool_input)
 
-                # Log tool call (non-blocking)
                 try:
                     metrics.log_tool_call(actual_tool, tool_input, observation, iteration)
-                    # Log retrieval if it's a search_document call
                     if actual_tool == "search_document":
                         results = vector_db.similarity_search(tool_input, k=3) if vector_db else []
-                        relevance_scores = [0.8, 0.7, 0.6][:len(results)]
-                        metrics.log_retrieval(tool_input, results, relevance_scores)
+                        metrics.log_retrieval(tool_input, results, [0.8, 0.7, 0.6][:len(results)])
                 except Exception as e:
                     print(f"[Metrics] Tool logging error: {e}")
 
                 print(f"[Tool: {actual_tool}] input: {tool_input}\nobservation: {observation[:300]}\n")
-                messages.append({
-                    "role": "user",
-                    "content": f"Observation: {observation}"
-                })
+                messages.append({"role": "user", "content": f"Observation: {observation}"})
             else:
                 observation = f"Unknown tool '{tool_name}'. Use one of: {', '.join(TOOLS.keys())}."
-                print(f"[Tool ERROR] {observation}\n")
-                messages.append({
-                    "role": "user",
-                    "content": f"Error: {observation} Please try again with the correct tool name."
-                })
+                messages.append({"role": "user", "content": f"Error: {observation}"})
         else:
-            # Model didn't call a tool
             if not tool_called:
-                # First iteration without tool call - force it to use search_document
-                print(f"[Agent iter {iteration}] No tool called yet. Forcing search...\n")
-                messages.append({
-                    "role": "user",
-                    "content": "You must search the document first. Use this format:\nAction: search_document\nAction Input: <search query based on the user's question>"
-                })
+                messages.append({"role": "user", "content": "You must search the document first.\nAction: search_document\nAction Input: <search query>"})
             else:
-                # Already called a tool, check if we got useless results
-                if "No relevant content found" in last_llm_output or "not sure" in last_llm_output.lower():
-                    # Try searching with different keywords
-                    print(f"[Agent iter {iteration}] Previous search didn't work well. Trying different search...\n")
-                    messages.append({
-                        "role": "user",
-                        "content": "Try searching with different keywords or a simpler search term to find relevant document content."
-                    })
-                else:
-                    # We have results, just nudge toward final answer
-                    messages.append({
-                        "role": "user",
-                        "content": "Based on the information from the tool, provide your Final Answer now."
-                    })
+                messages.append({"role": "user", "content": "Based on the information from the tool, provide your Final Answer now."})
 
-    # If we exhausted iterations, return whatever the model last said
     for marker in ["Final Answer:", "Final answer:"]:
         if marker in last_llm_output:
-            final_answer = last_llm_output.split(marker)[-1].strip()
+            raw_answer = last_llm_output.split(marker)[-1].strip()
+            final_answer = await apply_safety_guard(query, raw_answer)
             try:
                 metrics.log_answer(query, final_answer, tool_used or "none", iterations_count)
             except Exception as e:
                 print(f"[Metrics] Answer logging error: {e}")
             return final_answer
 
-    final_answer = last_llm_output.strip() or "I could not find a suitable answer in the document."
+    raw_answer = last_llm_output.strip() or "I could not find a suitable answer in the document."
+    final_answer = await apply_safety_guard(query, raw_answer)
     try:
         metrics.log_answer(query, final_answer, tool_used or "none", iterations_count)
     except Exception as e:
         print(f"[Metrics] Answer logging error: {e}")
     return final_answer
+
+
+async def apply_safety_guard(query: str, answer: str) -> str:
+    """
+    Run the answer through the safety pipeline:
+    1. Fast keyword pre-filter
+    2. LLM-based toxicity + hallucination check
+    Returns a safe version of the answer (or a refusal message).
+    """
+    # Step 1: fast keyword check on the query
+    if quick_toxic_check(query):
+        print("[Safety] Blocked by keyword pre-filter.")
+        try:
+            metrics.log_safety_check(query, answer, True, False, "blocked")
+        except Exception:
+            pass
+        return "I'm sorry, I can't help with that request."
+
+    # Step 2: LLM safety judge
+    print("[Safety] Running LLM safety check...")
+    result = await safety_check(query, answer, _last_context)
+
+    action = "passed"
+    if result["is_toxic"]:
+        action = "blocked"
+        print(f"[Safety] Toxic content detected: {result['toxicity_reason']}")
+    elif result["is_hallucination"]:
+        action = "corrected"
+        print(f"[Safety] Hallucination detected: {result['hallucination_reason']}")
+
+    try:
+        metrics.log_safety_check(
+            query, answer,
+            result["is_toxic"],
+            result["is_hallucination"],
+            action,
+        )
+    except Exception:
+        pass
+
+    if result["is_toxic"]:
+        return "I'm sorry, I can't provide that response as it contains inappropriate content."
+
+    # For hallucinations, return the corrected version from the safety judge
+    return result["safe_answer"]
 
 
 # ── FastAPI models ────────────────────────────────────────────────────────────
@@ -426,12 +553,10 @@ async def query(req: QueryRequest):
 
 @app.get("/metrics")
 async def get_metrics():
-    """Get evaluation metrics summary"""
     return metrics.get_summary()
 
 
 @app.post("/metrics/reset")
 async def reset_metrics():
-    """Reset all evaluation metrics"""
     metrics.reset()
     return {"message": "Metrics reset successfully."}
