@@ -21,7 +21,7 @@ app.add_middleware(
 )
 
 OLLAMA_URL = "http://localhost:11434/api/chat"
-OLLAMA_MODEL = "llama3.2"
+OLLAMA_MODEL = "documentagent"
 
 print("Loading embedding model...")
 embedding_model = HuggingFaceEmbeddings(model_name="all-MiniLM-L6-v2")
