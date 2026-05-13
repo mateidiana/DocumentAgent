@@ -560,3 +560,61 @@ async def get_metrics():
 async def reset_metrics():
     metrics.reset()
     return {"message": "Metrics reset successfully."}
+
+
+# ── RLHF Feedback Collection ──────────────────────────────────────────────────
+
+class FeedbackRequest(BaseModel):
+    query: str
+    answer: str
+    rating: int          # 1 = thumbs up, -1 = thumbs down
+    comment: str = ""    # optional free-text comment
+
+
+feedback_log: list[dict] = []
+
+
+@app.post("/feedback")
+async def submit_feedback(req: FeedbackRequest):
+    """
+    Collect human preference feedback on model responses.
+    This is the data collection step of RLHF — ratings are stored and
+    can later be used to train a reward model or fine-tune the LLM.
+    """
+    if req.rating not in (1, -1):
+        raise HTTPException(status_code=400, detail="Rating must be 1 (positive) or -1 (negative).")
+
+    entry = {
+        "timestamp": datetime.now().isoformat(),
+        "query": req.query,
+        "answer": req.answer,
+        "rating": req.rating,
+        "comment": req.comment,
+        "label": "positive" if req.rating == 1 else "negative",
+    }
+    feedback_log.append(entry)
+
+    # Persist to JSONL file so data survives server restarts
+    with open("feedback.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry) + "\n")
+
+    print(f"[RLHF] Feedback received: {entry['label']} for query: {req.query[:60]}")
+    return {"message": "Feedback recorded.", "total_feedback": len(feedback_log)}
+
+
+@app.get("/feedback")
+async def get_feedback():
+    """Return all collected feedback and summary stats."""
+    total = len(feedback_log)
+    positive = sum(1 for f in feedback_log if f["rating"] == 1)
+    negative = sum(1 for f in feedback_log if f["rating"] == -1)
+
+    return {
+        "summary": {
+            "total_feedback": total,
+            "positive": positive,
+            "negative": negative,
+            "positive_rate": round(positive / total, 2) if total > 0 else 0,
+        },
+        "entries": feedback_log[-20:],  # last 20 entries
+    }

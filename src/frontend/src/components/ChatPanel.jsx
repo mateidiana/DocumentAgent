@@ -2,7 +2,6 @@ import { useState, useRef, useEffect } from 'react'
 import MessageBubble from './MessageBubble.jsx'
 import styles from './ChatPanel.module.css'
 
-// Module-level counter — guaranteed unique IDs regardless of timing
 let msgCounter = 0
 function nextId() { return ++msgCounter }
 
@@ -14,7 +13,6 @@ export default function ChatPanel({ apiBase, indexed, docName }) {
   const textareaRef = useRef(null)
   const historyRef = useRef([])
 
-  // Clear chat and history whenever a new document is uploaded
   useEffect(() => {
     historyRef.current = []
     setMessages([])
@@ -31,13 +29,34 @@ export default function ChatPanel({ apiBase, indexed, docName }) {
     el.style.height = Math.min(el.scrollHeight, 120) + 'px'
   }
 
+  async function handleFeedback(msgId, rating) {
+    // Find the message and its preceding user query
+    const msgIndex = messages.findIndex(m => m.id === msgId)
+    const assistantMsg = messages[msgIndex]
+    const userMsg = messages[msgIndex - 1]
+
+    if (!assistantMsg || !userMsg) return
+
+    try {
+      await fetch(`${apiBase}/feedback`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          query: userMsg.content,
+          answer: assistantMsg.content,
+          rating,
+        }),
+      })
+      console.log(`[RLHF] Feedback submitted: ${rating === 1 ? 'positive' : 'negative'}`)
+    } catch (err) {
+      console.error('[RLHF] Failed to submit feedback:', err)
+    }
+  }
+
   async function handleSend() {
     const q = query.trim()
     if (!q || !indexed || loading) return
 
-    // Use monotonic counter — Date.now() can return the same value twice
-    // in the same millisecond, making userId === assistantId and causing
-    // streamed tokens to overwrite the user bubble.
     const userId = nextId()
     const assistantId = nextId()
 
@@ -56,11 +75,7 @@ export default function ChatPanel({ apiBase, indexed, docName }) {
       const res = await fetch(`${apiBase}/query`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          query: q,
-          history: historyRef.current,
-          k: 3,
-        }),
+        body: JSON.stringify({ query: q, history: historyRef.current, k: 3 }),
       })
 
       if (!res.ok) {
@@ -84,40 +99,24 @@ export default function ChatPanel({ apiBase, indexed, docName }) {
           if (!line.startsWith('data: ')) continue
           try {
             const data = JSON.parse(line.slice(6))
-
             if (data.error) {
-              setMessages(prev =>
-                prev.map(m => m.id === assistantId
-                  ? { ...m, content: '⚠ ' + data.error, isStreaming: false }
-                  : m
-                )
-              )
+              setMessages(prev => prev.map(m => m.id === assistantId
+                ? { ...m, content: '⚠ ' + data.error, isStreaming: false } : m))
               break
             }
             if (data.token) {
               fullResponse += data.token
-              setMessages(prev =>
-                prev.map(m => m.id === assistantId
-                  ? { ...m, content: m.content + data.token }
-                  : m
-                )
-              )
+              setMessages(prev => prev.map(m => m.id === assistantId
+                ? { ...m, content: m.content + data.token } : m))
             }
             if (data.done) {
-              setMessages(prev =>
-                prev.map(m => m.id === assistantId
-                  ? { ...m, isStreaming: false }
-                  : m
-                )
-              )
+              setMessages(prev => prev.map(m => m.id === assistantId
+                ? { ...m, isStreaming: false } : m))
             }
-          } catch {
-            // skip malformed SSE lines
-          }
+          } catch { /* skip malformed lines */ }
         }
       }
 
-      // Save completed turn into history for follow-up queries
       historyRef.current = [
         ...historyRef.current,
         { role: 'user', content: q },
@@ -125,12 +124,8 @@ export default function ChatPanel({ apiBase, indexed, docName }) {
       ]
 
     } catch (err) {
-      setMessages(prev =>
-        prev.map(m => m.id === assistantId
-          ? { ...m, content: '⚠ ' + err.message, isStreaming: false }
-          : m
-        )
-      )
+      setMessages(prev => prev.map(m => m.id === assistantId
+        ? { ...m, content: '⚠ ' + err.message, isStreaming: false } : m))
     }
 
     setLoading(false)
@@ -162,6 +157,7 @@ export default function ChatPanel({ apiBase, indexed, docName }) {
             content={msg.content}
             isLoading={msg.role === 'assistant' && msg.content === '' && msg.isStreaming}
             isStreaming={msg.isStreaming && msg.content !== ''}
+            onFeedback={(rating) => handleFeedback(msg.id, rating)}
           />
         ))}
 
